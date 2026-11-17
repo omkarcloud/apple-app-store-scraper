@@ -32,6 +32,6 @@ APPLE_APP_STORE_FANOUT = 4
 APPLE_APP_STORE_PROXY = os.environ.get("APPLE_APP_STORE_PROXY") or None
 
 
-def apple_app_store_proxy():
+def apple_app_store_proxy(*args, **kwargs):
     """The proxy for one HTTP session (None = direct)."""
     return os.environ.get("APPLE_APP_STORE_PROXY") or None

@@ -21,13 +21,14 @@ url, booleans as questions, prices as amount + currency, dates ISO, null
 for anything absent, no tracking / presentation-only junk.
 """
 import html as html_lib
-import json
+import fastjson
 import re
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from xml.etree import ElementTree
 
 from apple_app_store import refs
+from scraper_utils.values import bool_or_none as _bool, num as _float, to_int as _int
 
 _SSD_RE = re.compile(r'<script[^>]*id="serialized-server-data"[^>]*>(.*?)</script>', re.S)
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -60,30 +61,6 @@ def _text(value):
         value = str(value)
     value = value.strip()
     return value or None
-
-
-def _int(value):
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return int(value)
-    try:
-        return int(str(value).replace(",", "").strip())
-    except (TypeError, ValueError):
-        return None
-
-
-def _float(value):
-    if isinstance(value, bool):
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _bool(value):
-    return value if isinstance(value, bool) else None
 
 
 def plain_text(value):
@@ -207,7 +184,7 @@ def server_data(html):
     if not match:
         return None
     try:
-        return json.loads(match.group(1))
+        return fastjson.loads(match.group(1))
     except ValueError:
         return None
 

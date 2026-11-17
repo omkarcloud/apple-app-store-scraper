@@ -1,9 +1,11 @@
 """Apple App Store transport: plain curl_cffi with browser-impersonated TLS.
-No browser, no cookies, no token. Egress: one sticky datacenter proxy
-exit per thread session (config.apple_app_store_proxy(), knob
-APPLE_APP_STORE_EXIT; owner decision 2026-11-03: all traffic through the
-datacenter tier). A retryable failure drops the session, so the retry
-rides a fresh exit.
+No browser, no cookies, no token. Egress: one session per thread on the
+exit config.apple_app_store_proxy() names (knob APPLE_APP_STORE_EXIT): in
+production the shared gateway exit ("gateway", 2026-11-11; a fresh gateway address
+per request, so Apple's per-IP 429 has nothing to count; a sticky
+datacenter exit before that). A retryable failure drops the session, so
+the retry rides a fresh exit, and a call's last retry rides
+APPLE_APP_STORE_FALLBACK_EXIT (a datacenter exit).
 
 Four upstream surfaces (mapped live 2026-11-03, apple-app-store-scraper-
 research in memory):
@@ -41,7 +43,7 @@ Failure taxonomy (scraper_errors, mapped to HTTP by route_glue):
                          ids over the cap)                   — never retried
   AppStoreNotFound       404 / empty data                    — never retried
 """
-import json
+import fastjson
 import os
 import re
 import sys
@@ -55,6 +57,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
 import egress
 from scraper_errors import BadRequest, Blocked, NotFound, UpstreamError
+from scraper_utils import sessions
+from scraper_utils.pages import page_title as _page_title
 
 SITE = "https://apps.apple.com"
 API = SITE + "/api/apps"
@@ -119,43 +123,43 @@ _local = threading.local()
 def _session():
     sess = getattr(_local, "session", None)
     if sess is None:
-        from curl_cffi import requests as curl_requests
-        proxy = config.apple_app_store_proxy()
-        sess = curl_requests.Session(impersonate=IMPERSONATE)
+        proxy = config.apple_app_store_proxy(fallback=getattr(_local, "fallback", False))
+        sess = egress.new_session(proxy, impersonate=IMPERSONATE)     # a proxy URL, None, or the gateway exit ("gateway")
         sess.headers["accept-language"] = egress.accept_language(proxy)
-        if proxy:
-            sess.proxies = {"http": proxy, "https": proxy}
         _local.session = sess
     return sess
 
 
 def _drop_session():
     """Close the thread's session so the next call rides a fresh exit."""
-    sess = getattr(_local, "session", None)
-    _local.session = None
-    if sess is not None:
-        try:
-            sess.close()
-        except Exception:
-            pass
+    sessions.drop(_local)
 
 
 def _retrying(fn):
     """Run fn() under the site's retry policy: AppStoreUpstreamError (incl.
     Blocked) retries on a fresh session, so a per-IP 429 rides a new exit;
     NotFound / BadRequest surface at once. Five attempts with a short
-    backoff: a fresh exit clears the 429, waiting longer buys nothing."""
+    backoff: a fresh exit clears the 429, waiting longer buys nothing. The
+    last retry rides config.APPLE_APP_STORE_FALLBACK_EXIT, so a call the
+    configured exit (the gateway exit) keeps failing still gets one try on
+    another exit."""
     last = None
     attempts = config.APPLE_APP_STORE_MAX_RETRIES
-    for attempt in range(1, attempts + 1):
-        try:
-            return fn()
-        except AppStoreUpstreamError as e:
-            last = e
-            _drop_session()
-            if attempt < attempts:
-                time.sleep(config.APPLE_APP_STORE_RETRY_BACKOFF * attempt)
-    raise last
+    try:
+        for attempt in range(1, attempts + 1):
+            try:
+                return fn()
+            except AppStoreUpstreamError as e:
+                last = e
+                _drop_session()
+                if attempt < attempts:
+                    _local.fallback = attempt + 1 == attempts     # the session _session() builds next
+                    time.sleep(config.APPLE_APP_STORE_RETRY_BACKOFF * attempt)
+        raise last
+    finally:
+        if getattr(_local, "fallback", False):
+            _local.fallback = False
+            _drop_session()         # the next call starts on the configured exit again
 
 
 def _get(url, headers, timeout, label):
@@ -333,10 +337,6 @@ def fetch_storefronts():
 
 # ---- server-rendered pages --------------------------------------------------------
 
-def _page_title(text):
-    match = _TITLE_RE.search(text or "")
-    return match.group(1).strip() if match else ""
-
 
 def fetch_page(path, label):
     """GET an apps.apple.com page -> its serialized-server-data JSON (the
@@ -360,7 +360,7 @@ def fetch_page(path, label):
                 raise AppStoreNotFound(f"{label} not found")
             raise AppStoreBlocked(f"no server data in {label} page ({title[:60]!r})")
         try:
-            return json.loads(match.group(1))
+            return fastjson.loads(match.group(1))
         except ValueError as e:
             raise AppStoreUpstreamError(f"bad server data in {label} page: {e}")
     return _retrying(once)
@@ -410,7 +410,7 @@ def itunes_get(path, params, label):
         if status != 200:
             raise AppStoreUpstreamError(f"HTTP {status} for {label}")
         try:
-            return json.loads(resp.text)
+            return fastjson.loads(resp.text)
         except ValueError:
             raise AppStoreBlocked(f"non-JSON body for {label}: {(resp.text or '')[:80]}")
     return _retrying(once)
